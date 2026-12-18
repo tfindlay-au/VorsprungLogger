@@ -544,12 +544,42 @@ exactly one thing: packets that could not be sent, so that a cell outage or a
 pre-connect cold-start window leaves no permanent gap at the server.
 
 **Files are the only state.** `/SPOOL/<seq>.PKT`, one file per outage, `seq`
-monotonic and chosen at boot by scanning the directory (`max + 1`). No NVS, no
-high-water mark. Files left over from a previous boot are orphans awaiting
-drain, reported as `[SPOOL] n orphan file(s) pending drain`. A crash mid-drain
-leaves the file in place and the next attempt replays it from byte zero;
-Traccar accepts the resulting duplicates (no unique constraint on
-`(deviceid, devicetime)`).
+monotonic and chosen at boot by scanning the directory (`max + 1`, counting
+`.POS` names too so a stale sidecar is never inherited). No NVS. Files left
+over from a previous boot are orphans awaiting drain, reported as
+`[SPOOL] n orphan file(s) pending drain`.
+
+**Drain position (v1.4.0).** Each file being drained has a sidecar
+`/SPOOL/<seq>.POS`: a 4-byte big-endian offset of the next record to send,
+saved every `DRAIN_POS_SAVE_EVERY` (10) sent records and whenever the read
+handle closes (failed send, rewind, standby). Reopening a file seeks there, so
+an interrupted drain resumes instead of restarting. Up to v1.3.2 the offset
+lived only in the open handle and every interruption replayed the file from
+byte zero, so some records reached Traccar dozens of times (§16.8).
+A crash now replays at most 10 records. Traccar accepts duplicates (no unique
+constraint on `(deviceid, devicetime)`).
+
+**Resend window (v1.4.0).** `transmit()` reports success when the modem
+accepts the datagram; the server never confirms data packets. A fading link
+keeps accepting sends for up to ~2.5 min before `cell.check()` or a send error
+notices (§16.8). So on link loss everything sent in the last
+`RESEND_WINDOW_MS` (180 s) goes back to the spool, via `requeueRecentSends()`:
+
+- **live packets** from `SentRing`, a 64 KB RAM ring of exact wire bytes plus
+  the stamped flag and capture tick (unstamped ones re-enter via
+  `appendUnstamped()` and are back-stamped as usual);
+- **drained packets** by `rewindDrain()`: the drain keeps one checkpoint
+  (time, file, offset) per second, and each file touched inside the window gets
+  its `.POS` moved back to the first record sent inside it. A file that reached
+  its end is *retired*, not deleted: skipped by the drain but kept until its
+  last send ages out of the window (`drained+removed`), so a rewind can still
+  reach it. Up to 8 retirees; past that the oldest goes early.
+
+Triggers: the first failed live transmit of a run, the top of the
+not-connected branch (after `cell.check()` failure or too many connection
+errors), and standby. Standby always re-queues because a park in a dead spot
+looks the same as a healthy link from the device, and RAM does not survive to
+the next trip. The cost is up to 180 s of duplicates per link loss and per park.
 
 **Record format.** 2-byte big-endian length, then the exact wire bytes of the
 packet. A record built before the session had a UTC anchor is written by
@@ -567,25 +597,28 @@ every 30 records, bounding power-cut loss while keeping the FAT entry honest.
   the spool, oldest first, before each connect attempt and once a second during
   the 3-minute reconnect cool-off, so the 32-slot ring never has to drop a
   record while offline;
-- standby → `closeForStandby()` flushes and closes both handles before the
-  restart.
+- link loss or standby → `requeueRecentSends()` re-spools the last
+  `RESEND_WINDOW_MS` of sends (see above);
+- standby → any still-queued RAM buffers are spooled, then `closeForStandby()`
+  flushes and closes both handles (saving the drain offset) before the restart.
 
 **When records leave.** The first successful live transmit after an outage
 calls `endOutage()`, closing the active file (`[SPOOL] outage end n record(s)`).
 `drainOneRecord()` runs only when the live producer has nothing queued, so live
 data keeps first refusal on the cell link: oldest file first, one record per
 call, ~10 records/s when fully idle, naturally interleaved with live packets
-otherwise. The file is unlinked when its last record has gone. Preconditions
-and drop rules:
+otherwise. When its last record has gone the file is retired, then unlinked
+once the resend window has passed. Preconditions and drop rules:
 
 | Condition | Action | Log line |
 |---|---|---|
 | no time anchor yet | wait (nothing is sent untimed) | — |
 | unstamped record from a different boot | drop the record | `stale-boot record dropped` |
 | unstamped record, anchor present | back-stamp, send | — |
-| transmit fails | leave the record, close the handle, retry next pass | — |
+| transmit fails | save this record's offset to `.POS`, close the handle, retry next pass | — |
 | truncated header/payload or length > `SERIALIZE_BUFFER_SIZE + 13` | drop the **file** | `short header` / `short payload` / `bad length` |
-| end of file | unlink | `drained` |
+| end of file | retire, unlink after `RESEND_WINDOW_MS` | `drained (held for resend window)`, later `drained+removed` |
+| link loss | move `.POS` back to the first record sent in the window | `rewind /SPOOL/<seq>.PKT to <offset>` |
 
 Record production stalls during the blocking modem reconnect, so an outage
 window holds fewer rows than the same time live; duplicates are expected (§12).
@@ -885,6 +918,33 @@ mid-drive gap in the second drive was a cell dropout the spool did not backfill
 (open item 6).
 
 ---
+
+### 16.8 Spool defects found in field data (v1.3.2), fixed in v1.4.0
+
+A long stretch of driving in intermittent coverage exercised the spool far
+harder than city use. Analysis was done on unique records only: dedupe key is
+`devicetime` plus `attributes` minus Traccar's own `distance`, `totalDistance`,
+`motion` and `hours`, which differ on every arrival.
+
+**Store-and-forward worked.** Backlogs of up to a day were delivered and filed
+at the right `devicetime`.
+
+**Defect 1: re-sends.** Roughly 45 % of rows were repeats of records already
+delivered, some records arriving dozens of times. The cause was the drain
+offset living only in the open file handle (§14). Fixed by the `.POS` sidecar.
+
+**Defect 2: holes at outage onset.** Gaps of 40–140 s with the vehicle moving,
+almost absent in good coverage, clustered on the boundary between live and
+spooled data: live rows, a hole, then spooled rows. Some fell inside drained
+data, i.e. drained records sent into a dying link. The cause: `transmit()`
+treats "modem accepted it" as delivered. Fixed by the resend window (§14).
+Server-side acks for data packets would be the complete fix but need the
+Traccar decoder changed; not done.
+
+**To check after flashing v1.4.0:** unique/total row ratio near 1 outside
+re-queues (each adds up to ~180 duplicates); moving gaps bordered by spooled
+data drop to near zero; serial shows `link lost: re-spooled n live record(s)`
+and `rewind` lines at outages.
 
 ## 17. Build & Flash
 

@@ -133,6 +133,7 @@ CUDS uds;
 MEMS_I2C* mems = 0;
 
 RecordSpool spool;
+SentRing sentRing;
 
 TeleClientUDP teleClient;
 
@@ -970,6 +971,29 @@ void spoolQueuedBuffers(CStorageRAM& store)
 }
 
 /*******************************************************************************
+  Re-queueing recent sends on link loss
+
+  A send is only "the modem accepted it": nothing confirms delivery, and a
+  fading link keeps accepting packets for minutes before any check fails. So
+  whenever the link is found lost (and at standby, which may be in a dead
+  spot), everything sent in the last RESEND_WINDOW_MS goes back to the spool:
+  live packets from sentRing, drained packets by rewinding their files.
+  Call before spooling anything newer so the spool stays chronological.
+*******************************************************************************/
+void requeueRecentSends()
+{
+  int live = sentRing.respool(spool, RESEND_WINDOW_MS);
+  int files = spool.rewindDrain(RESEND_WINDOW_MS);
+  if (live || files) {
+    Serial.print("[SPOOL] link lost: re-spooled ");
+    Serial.print(live);
+    Serial.print(" live record(s), rewound ");
+    Serial.print(files);
+    Serial.println(" drain file(s)");
+  }
+}
+
+/*******************************************************************************
   Initializing network, maintaining connection and doing transmissions
 *******************************************************************************/
 void telemetry(void* inst)
@@ -993,9 +1017,13 @@ void telemetry(void* inst)
       }
       state.clear(STATE_NET_READY | STATE_CELL_CONNECTED);
       teleClient.reset();
-      // Close any in-progress spool file so its FAT directory entry is
-      // committed before the device restarts on wake. Orphan files are
-      // re-discovered by spool.init() on next boot.
+      // Whatever was recently sent, or never got sent, goes to the spool:
+      // RAM does not survive to the next trip, and a park in a dead spot
+      // looks exactly like a healthy link from here. Then close the spool
+      // files so their FAT entries are committed before the device restarts
+      // on wake. Orphan files are re-discovered by spool.init() on next boot.
+      requeueRecentSends();
+      spoolQueuedBuffers(store);
       spool.closeForStandby();
       bufman.purge();
 
@@ -1017,8 +1045,10 @@ void telemetry(void* inst)
     while (state.check(STATE_WORKING)) {
       if (!state.check(STATE_CELL_CONNECTED)) {
         connErrors = 0;
-        // Records queued up since the link dropped (or since boot) go to the
-        // spool now, before the blocking connect attempt below.
+        // Records sent into the dying link, then records queued up since it
+        // dropped (or since boot), go to the spool now, before the blocking
+        // connect attempt below.
+        requeueRecentSends();
         spoolQueuedBuffers(store);
         if (!initCell() || !teleClient.connect()) {
           teleClient.cell.end();
@@ -1072,8 +1102,11 @@ void telemetry(void* inst)
         // The link is good again — close any open outage file so the drain
         // path picks it up on the next idle gap (no-op when none is open).
         spool.endOutage();
+        sentRing.push(store.buffer(), store.length(), stamped, tick);
         showStats();
       } else {
+        // First failure of a run: the link went bad some time before this.
+        if (connErrors == 0) requeueRecentSends();
         timeoutsNet++;
         connErrors++;
         printTimeoutStats();

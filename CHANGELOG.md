@@ -7,6 +7,35 @@ what identifies a flashed binary in a serial log.
 Versioning started at v1.1.0; earlier work is summarised at the bottom for
 continuity. Design rationale lives in `SPDD.md`, referenced by section.
 
+## v1.4.0 — 2026-12-18
+
+**Store-and-forward fixes** (SPDD §16.8). Field data from intermittent
+coverage showed the spool delivering backlogs with correct timestamps, but
+roughly 45 % of rows were repeats, and data was lost for the first minute or
+two of each outage.
+
+Fixed
+
+- **Drains resume instead of restarting.** The drain offset is saved to a
+  `/SPOOL/<seq>.PKT` sidecar, `/SPOOL/<seq>.POS`, every 10 records and on every
+  handle close. A failed send, a standby or a crash used to replay the whole
+  file from byte zero, so some records reached Traccar dozens of times.
+- **Sends into a dying link are no longer lost.** A send only means the modem
+  accepted it, and a fading link keeps accepting for up to ~2.5 min before
+  anything notices. On link loss (first failed send, `cell.check()` failure,
+  too many connection errors) and at standby, everything sent in the last
+  180 s goes back to the spool: live packets from a new 64 KB RAM ring
+  (`SentRing`), drained packets by rewinding their files. A fully drained file
+  is held for the window before deletion so it can still be rewound.
+- Standby now also spools RAM buffers still queued, instead of purging them.
+
+Costs, accepted: up to ~180 duplicate rows per link loss and per park; 64 KB of
+static RAM.
+
+Toolchain: the PlatformIO platform is unpinned and updated itself for this
+build — now `espressif32` 55.03.37 with arduino-esp32 3.3.7. Any behaviour
+change not explained above may come from the core, not this release.
+
 ## v1.3.2 — 2026-09-07
 
 **Field verified 2026-09-09:** external module carrying the fix over two

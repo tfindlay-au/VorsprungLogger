@@ -4,6 +4,7 @@
 #include <SPI.h>
 #include <FS.h>
 #include <SD.h>
+#include "config.h"
 
 class CStorage {
 public:
@@ -76,17 +77,26 @@ class TeleClientUDP;
 // in /SPOOL/<seq>.PKT, one file per outage. endOutage() closes the active
 // file on the first successful transmit afterwards; drainOneRecord() then
 // walks the oldest file forward, re-sending records throttled by the
-// caller until the file is empty and unlinks it.
+// caller.
 //
 // Records built before this session had a UTC anchor carry no timestamp of
 // their own, so they go in via appendUnstamped() with their raw capture tick
 // and the boot ID that tick belongs to; drainOneRecord() resolves the tick
 // against the anchor and splices the time PIDs in on the way out.
 //
-// Files-in-/SPOOL/ are the only state — no NVS, no high-water mark. A
-// crashed mid-drain leaves the file in place so the next attempt replays
-// it from byte zero. Some records arrive at the server twice; Traccar
-// accepts the duplicates (no unique constraint on (deviceid, devicetime)).
+// Drain position. Each file being drained has a sidecar /SPOOL/<seq>.POS
+// holding the byte offset of the next record to send, saved every
+// DRAIN_POS_SAVE_EVERY records and whenever the read handle closes. A closed
+// handle, a failed send or a reboot resumes from there instead of from byte
+// zero (v1.3.2 and earlier restarted the file, which re-sent some records
+// dozens of times).
+//
+// Rewind on link loss. A send is only "the modem took it", so records drained
+// while the link was dying may never have arrived. rewindDrain() moves each
+// file touched within the window back to the first record sent inside it. A
+// file that reached its end is not deleted straight away: it is "retired"
+// (skipped by the drain) until its last send ages out of the window, so a
+// rewind can still reach it.
 class RecordSpool {
 public:
     bool init();
@@ -97,13 +107,27 @@ public:
     bool hasFilesToDrain();    // any spool files awaiting drain
     // `store` is scratch space for back-stamping; it is left purged.
     bool drainOneRecord(TeleClientUDP& tc, CStorageRAM& store);
+    // Re-queue every drained record sent in the last `windowMs`. Returns how
+    // many spool files were moved back.
+    int  rewindDrain(uint32_t windowMs);
 
 private:
+    struct Checkpoint { uint32_t ms; uint32_t seq; uint32_t offset; };
+    struct Retired    { uint32_t seq; uint32_t ms; };
+    static const int MAX_RETIRED = 8;
+
     bool writeRecord(const uint8_t* prefix, uint8_t prefixLen, const char* data, uint16_t len);
     bool openOutageFile();
     bool openNextDrainFile();
     int  findOldestSeq(uint32_t excludeSeq);
+    bool isRetired(uint32_t seq);
     void dropDrainFile(const char* reason);
+    void retireDrainFile();
+    void expireRetired(uint32_t windowMs);
+    void closeDrain(uint32_t offset);
+    void saveDrainPos(uint32_t seq, uint32_t offset);
+    uint32_t loadDrainPos(uint32_t seq);
+    void checkpoint(uint32_t offset);
 
     File m_outage;
     File m_drain;
@@ -111,6 +135,35 @@ private:
     uint32_t m_drainSeq = 0;
     uint32_t m_nextSeq = 1;
     uint32_t m_appendCount = 0;
+    uint32_t m_drainSent = 0;          // records sent from the open drain file
+
+    Checkpoint m_cp[DRAIN_CHECKPOINTS];
+    int m_cpHead = 0;                  // next slot to write
+    int m_cpCount = 0;
+    Retired m_retired[MAX_RETIRED];
+    int m_retiredCount = 0;
+};
+
+// RAM ring of the live packets sent in the last few minutes, exact wire bytes,
+// so a link loss can put them back into the spool (see RESEND_WINDOW_MS).
+// Oldest entries are overwritten when the byte or entry budget runs out; an
+// entry's data is always contiguous.
+class SentRing {
+public:
+    void push(const char* data, uint16_t len, bool stamped, uint64_t tickUs);
+    // Append every entry sent within `windowMs` to the spool, oldest first,
+    // then empty the ring. Returns the number of records re-spooled.
+    int  respool(RecordSpool& spool, uint32_t windowMs);
+
+private:
+    struct Entry { uint32_t offset; uint16_t len; bool stamped; uint32_t ms; uint64_t tick; };
+    void evictOldest();
+
+    char m_data[SENT_RING_BYTES];
+    Entry m_entry[SENT_RING_ENTRIES];
+    int m_oldest = 0;                  // index of the oldest entry
+    int m_count = 0;
+    uint32_t m_writePos = 0;           // next free byte in m_data
 };
 
 #endif // TELESTORE_H_INCLUDED

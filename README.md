@@ -22,7 +22,7 @@ UDS DIDs are polled by a tiered countdown scheduler (`UDS_FAST` / `UDS_SLOW` / `
 * Telemetry over **cellular UDP** to a Traccar endpoint, framed as `devid#PID:value,...*checksum` (the Freematics protocol, port 5170). Stock Traccar stores the UDS PIDs as `io<decimal>` attributes; the author's deployment runs a fork whose decoder gives them names.
 * On a cell outage, unsent packets spool to microSD (`/SPOOL/<seq>.PKT`, one file per outage) and drain back to the server in the gaps between live packets once the link returns. The SD card holds nothing else; there is no continuous logging. See [`SPDD.md`](SPDD.md) §14.
 * **Every record carries its own capture time**, derived from a monotonic tick plus a UTC anchor taken from GNSS, or from the cellular network when there is no fix yet. Replayed records are filed at the moment they were captured, not the moment they arrived; records captured before any clock source existed are back-stamped on the way out of the spool. See [`TIME.md`](TIME.md).
-* There is no end-to-end acknowledgement. A packet is spooled when the modem fails to confirm the send, which sometimes happens after the datagram has already gone out, so Traccar receives some rows twice. Traccar accepts the duplicates.
+* There is no end-to-end acknowledgement: a send counts as done when the modem accepts it. So whenever the link is found lost, and at every park, the last three minutes of sends go back into the spool, because a fading link keeps accepting packets that never arrive. Drains resume where they stopped (`.POS` sidecar). Traccar receives some rows twice and accepts the duplicates.
 
 ## In-car feedback
 

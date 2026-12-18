@@ -6,7 +6,7 @@
 * Bump the version when behaviour changes and add an entry to CHANGELOG.md;
 * the build timestamp printed alongside it pins the exact binary either way.
 **************************************/
-#define FIRMWARE_VERSION "v1.3.2"
+#define FIRMWARE_VERSION "v1.4.0"
 
 /**************************************
 * Circular Buffer Configuration
@@ -15,6 +15,22 @@
 #define BUFFER_SLOTS 32 /* max number of buffer slots */
 #define BUFFER_LENGTH 256 /* bytes per slot */
 #define SERIALIZE_BUFFER_SIZE 1024 /* bytes */
+
+/**************************************
+* Store-and-forward resend window
+* A UDP send counts as delivered the moment the modem accepts it; nothing comes
+* back from the server. While the signal fades the modem keeps accepting
+* packets that never arrive, for up to ~2.5 min before the link check fails
+* (seen in field data as 40-140 s holes at outage onset). So on every detected link loss,
+* whatever was sent in the last RESEND_WINDOW_MS goes back into the spool:
+* live packets from a RAM ring, drained packets by rewinding their spool file.
+* Duplicates are harmless; Traccar accepts them.
+**************************************/
+#define RESEND_WINDOW_MS (180UL * 1000) /* covers the longest hole measured (~140 s) */
+#define SENT_RING_BYTES (64 * 1024)     /* ~180 s of live packets at ~1 Hz, ~300 B each */
+#define SENT_RING_ENTRIES 256
+#define DRAIN_CHECKPOINTS 256           /* at most one per second per spool file */
+#define DRAIN_POS_SAVE_EVERY 10         /* records between drain-position saves */
 
 /**************************************
 * Configuration Definitions

@@ -144,6 +144,23 @@ static inline void spoolPath(char* out, size_t cap, uint32_t seq)
     snprintf(out, cap, "/SPOOL/%u.PKT", (unsigned int)seq);
 }
 
+// Sidecar holding the drain offset of /SPOOL/<seq>.PKT.
+static inline void posPath(char* out, size_t cap, uint32_t seq)
+{
+    snprintf(out, cap, "/SPOOL/%u.POS", (unsigned int)seq);
+}
+
+// Parse a directory entry name ("/SPOOL/12.PKT" or "12.PKT") into its sequence
+// number and whether it is a .PKT spool file. 0 means not a spool name.
+static uint32_t spoolSeqOf(const char* fullName, bool& isPkt)
+{
+    const char* name = strrchr(fullName, '/');
+    name = name ? name + 1 : fullName;
+    const char* dot = strrchr(name, '.');
+    isPkt = dot && strcasecmp(dot, ".PKT") == 0;
+    return (uint32_t)atoi(name);
+}
+
 bool RecordSpool::init()
 {
     SPI.begin();
@@ -163,18 +180,19 @@ bool RecordSpool::init()
 
     // Scan existing /SPOOL/*.PKT to choose the next sequence number. Pre-existing
     // files are orphans from a previous outage that did not get drained — leave
-    // them in place so drainOneRecord() picks them up later.
+    // them in place so drainOneRecord() picks them up later, resuming from their
+    // .POS sidecar. A .POS also counts toward the next sequence so a stale one
+    // can never be inherited by a new outage file.
     File root = SD.open("/SPOOL");
     uint32_t maxSeq = 0;
     int orphans = 0;
     if (root) {
         File f;
         while ((f = root.openNextFile())) {
-            const char* name = strrchr(f.name(), '/');
-            name = name ? name + 1 : f.name();
-            unsigned int n = atoi(name);
+            bool isPkt;
+            uint32_t n = spoolSeqOf(f.name(), isPkt);
             if (n > maxSeq) maxSeq = n;
-            if (n > 0) orphans++;
+            if (n > 0 && isPkt) orphans++;
             f.close();
         }
         root.close();
@@ -258,10 +276,53 @@ void RecordSpool::closeForStandby()
         m_outage.close();
         m_outageSeq = 0;
     }
-    if (m_drain) {
-        m_drain.close();
-        m_drainSeq = 0;
+    if (m_drain) closeDrain(m_drain.position());
+    // Anything that needed rewinding was rewound by the caller just before.
+    m_cpCount = 0;
+}
+
+void RecordSpool::saveDrainPos(uint32_t seq, uint32_t offset)
+{
+    char path[32];
+    posPath(path, sizeof(path), seq);
+    File f = SD.open(path, FILE_WRITE);   // "w": truncates
+    if (!f) {
+        Serial.print("[SPOOL] pos save fail: ");
+        Serial.println(path);
+        return;
     }
+    uint8_t b[4] = { (uint8_t)(offset >> 24), (uint8_t)(offset >> 16), (uint8_t)(offset >> 8), (uint8_t)offset };
+    f.write(b, 4);
+    f.close();
+}
+
+uint32_t RecordSpool::loadDrainPos(uint32_t seq)
+{
+    char path[32];
+    posPath(path, sizeof(path), seq);
+    if (!SD.exists(path)) return 0;
+    File f = SD.open(path, FILE_READ);
+    if (!f) return 0;
+    uint8_t b[4];
+    uint32_t offset = 0;
+    if (f.read(b, 4) == 4)
+        offset = ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) | ((uint32_t)b[2] << 8) | b[3];
+    f.close();
+    return offset;
+}
+
+void RecordSpool::closeDrain(uint32_t offset)
+{
+    saveDrainPos(m_drainSeq, offset);
+    m_drain.close();
+    m_drainSeq = 0;
+}
+
+bool RecordSpool::isRetired(uint32_t seq)
+{
+    for (int i = 0; i < m_retiredCount; i++)
+        if (m_retired[i].seq == seq) return true;
+    return false;
 }
 
 int RecordSpool::findOldestSeq(uint32_t excludeSeq)
@@ -271,12 +332,11 @@ int RecordSpool::findOldestSeq(uint32_t excludeSeq)
     int oldest = -1;
     File f;
     while ((f = root.openNextFile())) {
-        const char* name = strrchr(f.name(), '/');
-        name = name ? name + 1 : f.name();
-        unsigned int n = atoi(name);
+        bool isPkt;
+        uint32_t n = spoolSeqOf(f.name(), isPkt);
         f.close();
-        if (n == 0) continue;
-        if (n == excludeSeq) continue;
+        if (n == 0 || !isPkt) continue;
+        if (n == excludeSeq || isRetired(n)) continue;
         if (oldest < 0 || (int)n < oldest) oldest = (int)n;
     }
     root.close();
@@ -303,11 +363,18 @@ bool RecordSpool::openNextDrainFile()
         return false;
     }
     m_drainSeq = (uint32_t)seq;
+    m_drainSent = 0;
+    uint32_t size = m_drain.size();
+    uint32_t pos = loadDrainPos(m_drainSeq);
+    if (pos > size) pos = size;
+    m_drain.seek(pos);
     Serial.print("[SPOOL] draining ");
     Serial.print(path);
-    Serial.print(" (");
-    Serial.print((unsigned int)m_drain.size());
-    Serial.println(" bytes)");
+    Serial.print(" from ");
+    Serial.print((unsigned int)pos);
+    Serial.print(" of ");
+    Serial.print((unsigned int)size);
+    Serial.println(" bytes");
     return true;
 }
 
@@ -317,6 +384,9 @@ void RecordSpool::dropDrainFile(const char* reason)
     spoolPath(path, sizeof(path), m_drainSeq);
     if (m_drain) m_drain.close();
     SD.remove(path);
+    char pos[32];
+    posPath(pos, sizeof(pos), m_drainSeq);
+    SD.remove(pos);
     Serial.print("[SPOOL] ");
     Serial.print(reason);
     Serial.print(": ");
@@ -324,8 +394,115 @@ void RecordSpool::dropDrainFile(const char* reason)
     m_drainSeq = 0;
 }
 
+// The open drain file reached its end. Keep it on the card, skipped by the
+// drain, until its last send ages out of the resend window — a link loss
+// inside that window may still need to rewind into it.
+void RecordSpool::retireDrainFile()
+{
+    if (m_retiredCount == MAX_RETIRED) {
+        // Out of slots: the oldest retiree (slot 0, they are appended in
+        // order) loses its rewind cover early.
+        char path[32];
+        spoolPath(path, sizeof(path), m_retired[0].seq);
+        SD.remove(path);
+        posPath(path, sizeof(path), m_retired[0].seq);
+        SD.remove(path);
+        for (int i = 1; i < m_retiredCount; i++) m_retired[i - 1] = m_retired[i];
+        m_retiredCount--;
+    }
+    uint32_t seq = m_drainSeq;
+    closeDrain(m_drain.size());
+    m_retired[m_retiredCount++] = { seq, millis() };
+    Serial.print("[SPOOL] drained (held for resend window): /SPOOL/");
+    Serial.print((unsigned int)seq);
+    Serial.println(".PKT");
+}
+
+void RecordSpool::expireRetired(uint32_t windowMs)
+{
+    uint32_t now = millis();
+    int w = 0;
+    for (int i = 0; i < m_retiredCount; i++) {
+        if (now - m_retired[i].ms >= windowMs) {
+            char path[32];
+            spoolPath(path, sizeof(path), m_retired[i].seq);
+            SD.remove(path);
+            posPath(path, sizeof(path), m_retired[i].seq);
+            SD.remove(path);
+            Serial.print("[SPOOL] drained+removed: /SPOOL/");
+            Serial.print((unsigned int)m_retired[i].seq);
+            Serial.println(".PKT");
+        } else {
+            m_retired[w++] = m_retired[i];
+        }
+    }
+    m_retiredCount = w;
+}
+
+// Remember where in which file the drain was at this moment. One checkpoint
+// per second per file is enough resolution for a minutes-long window.
+void RecordSpool::checkpoint(uint32_t offset)
+{
+    uint32_t now = millis();
+    if (m_cpCount) {
+        const Checkpoint& last = m_cp[(m_cpHead + DRAIN_CHECKPOINTS - 1) % DRAIN_CHECKPOINTS];
+        if (last.seq == m_drainSeq && now - last.ms < 1000) return;
+    }
+    m_cp[m_cpHead] = { now, m_drainSeq, offset };
+    m_cpHead = (m_cpHead + 1) % DRAIN_CHECKPOINTS;
+    if (m_cpCount < DRAIN_CHECKPOINTS) m_cpCount++;
+}
+
+int RecordSpool::rewindDrain(uint32_t windowMs)
+{
+    // The open handle's position goes to its sidecar first, so a file the
+    // window does not reach still resumes where it was.
+    if (m_drain) closeDrain(m_drain.position());
+
+    const int MAX_FILES = 16;
+    uint32_t seqs[MAX_FILES], offs[MAX_FILES];
+    int files = 0;
+    uint32_t now = millis();
+    for (int i = 0; i < m_cpCount; i++) {
+        const Checkpoint& c = m_cp[(m_cpHead + DRAIN_CHECKPOINTS - m_cpCount + i) % DRAIN_CHECKPOINTS];
+        if (now - c.ms >= windowMs) continue;
+        int k = 0;
+        while (k < files && seqs[k] != c.seq) k++;
+        if (k == files) {
+            if (files == MAX_FILES) continue;
+            seqs[files] = c.seq;
+            offs[files] = c.offset;
+            files++;
+        } else if (c.offset < offs[k]) {
+            offs[k] = c.offset;
+        }
+    }
+    m_cpCount = 0;
+
+    int rewound = 0;
+    for (int k = 0; k < files; k++) {
+        char path[32];
+        spoolPath(path, sizeof(path), seqs[k]);
+        if (!SD.exists(path)) continue;
+        saveDrainPos(seqs[k], offs[k]);
+        // A retired file becomes an ordinary drain candidate again.
+        int w = 0;
+        for (int i = 0; i < m_retiredCount; i++)
+            if (m_retired[i].seq != seqs[k]) m_retired[w++] = m_retired[i];
+        m_retiredCount = w;
+        Serial.print("[SPOOL] rewind ");
+        Serial.print(path);
+        Serial.print(" to ");
+        Serial.println((unsigned int)offs[k]);
+        rewound++;
+    }
+    return rewound;
+}
+
 bool RecordSpool::drainOneRecord(TeleClientUDP& tc, CStorageRAM& store)
 {
+    expireRetired(RESEND_WINDOW_MS);
+
     // Until something has told this device the time, draining can only spend
     // records on server-arrival stamps — the exact defect the spool exists to
     // avoid. Wait; the anchor lands within seconds of the link coming up.
@@ -333,9 +510,9 @@ bool RecordSpool::drainOneRecord(TeleClientUDP& tc, CStorageRAM& store)
 
     if (!m_drain && !openNextDrainFile()) return false;
 
-    // Reached end of file → unlink, look for the next file on the next call.
+    // Reached end of file → retire it, look for the next file on the next call.
     if (m_drain.position() >= m_drain.size()) {
-        dropDrainFile("drained");
+        retireDrainFile();
         return true;
     }
 
@@ -392,17 +569,67 @@ bool RecordSpool::drainOneRecord(TeleClientUDP& tc, CStorageRAM& store)
 
     if (tc.transmit(out, outLen)) {
         store.purge();
+        checkpoint(recordStart);
+        if (++m_drainSent % DRAIN_POS_SAVE_EVERY == 0)
+            saveDrainPos(m_drainSeq, m_drain.position());
         return true;
     }
 
-    // Transmit failed — leave the record in place so the next drain pass
-    // replays from here. Close the read handle; the cell is in a bad way and
-    // a new outage spool file will open the moment live transmits start
-    // failing too. Seek back so the position is preserved if we keep the
-    // handle open later (defensive — we close right after).
-    m_drain.seek(recordStart);
-    m_drain.close();
-    m_drainSeq = 0;
+    // Transmit failed — the cell is in a bad way, and a new outage spool file
+    // will open the moment live transmits start failing too. Close the read
+    // handle with this record as the resume point.
+    closeDrain(recordStart);
     store.purge();
     return false;
+}
+
+/*******************************************************************************
+  SentRing — the last few minutes of live sends, for re-spooling on link loss.
+*******************************************************************************/
+
+void SentRing::evictOldest()
+{
+    m_oldest = (m_oldest + 1) % SENT_RING_ENTRIES;
+    m_count--;
+}
+
+void SentRing::push(const char* data, uint16_t len, bool stamped, uint64_t tickUs)
+{
+    if (len == 0 || len > SENT_RING_BYTES / 4) return;
+    if (m_count == SENT_RING_ENTRIES) evictOldest();
+
+    // Entries are written contiguously, so everything at or after m_writePos
+    // is older than everything before it. Wrapping evicts that older tail
+    // first; then whatever the new bytes would overlap goes, oldest first.
+    uint32_t start = m_writePos;
+    if (start + len > SENT_RING_BYTES) {
+        while (m_count && m_entry[m_oldest].offset >= start) evictOldest();
+        start = 0;
+    }
+    while (m_count && m_entry[m_oldest].offset >= start && m_entry[m_oldest].offset < start + len)
+        evictOldest();
+
+    memcpy(m_data + start, data, len);
+    m_entry[(m_oldest + m_count) % SENT_RING_ENTRIES] = { start, len, stamped, (uint32_t)millis(), tickUs };
+    m_count++;
+    m_writePos = start + len;
+}
+
+int SentRing::respool(RecordSpool& spool, uint32_t windowMs)
+{
+    uint32_t now = millis();
+    int n = 0;
+    for (int i = 0; i < m_count; i++) {
+        const Entry& e = m_entry[(m_oldest + i) % SENT_RING_ENTRIES];
+        if (now - e.ms >= windowMs) continue;
+        if (e.stamped)
+            spool.append(m_data + e.offset, e.len);
+        else
+            spool.appendUnstamped(m_data + e.offset, e.len, e.tick);
+        n++;
+    }
+    m_oldest = 0;
+    m_count = 0;
+    m_writePos = 0;
+    return n;
 }
